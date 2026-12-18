@@ -1,0 +1,4 @@
+build/
+*.log
+config/serve.env
+.DS_Store
