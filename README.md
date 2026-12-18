@@ -19,3 +19,13 @@ cp config/serve.env.example config/serve.env
 ```
 
 Use `./serve.sh status`, `./serve.sh stop`, or `./serve.sh logs` to manage the server.
+
+The server exposes an OpenAI-compatible API at `http://localhost:8000/v1`
+(`POST /v1/chat/completions` with streaming, `temperature`, `seed`, and
+`reasoning_effort`).
+
+## Benchmarks
+
+See [BENCHMARKS.md](BENCHMARKS.md) for measured prefill/decode speeds, prefix
+cache speedup, temperature behavior, and thermals on DGX Spark. Reproduce with
+`python3 tools/bench.py` against a running server.
