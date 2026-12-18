@@ -1,59 +1,103 @@
 # Titanverse Benchmarks
 
-Measured on **NVIDIA DGX Spark (GB10, sm_121a)** serving **NemoChonk-Nano-95B-A7B-Preview-NVFP4**
-(MoE, 95B total / 7B active), trunk NVFP4, head FP8, MTP depth 2, max context 1,048,576.
+All numbers **measured on a real NVIDIA DGX Spark (GB10, SM121)** serving the live
+engine over the OpenAI-compatible HTTP API.
 
-Reproduce with `python3 tools/bench.py` against a running server (see `serve.sh`).
+**Engine config:** Mistral 5 Nano `NemoChonk-Nano-95B-A7B-Preview` (NVFP4 experts,
+mixed NVFP4/FP8 trunk, FP8 head), MTP depth 2, max context 1,048,576, prefix cache on.
 
-## Prefill (cold cache, unique prompts)
+**Reproduce:**
+```bash
+# start the server first (./serve.sh start), then:
+python3 tools/bench.py            # core prefill/decode/temp/cache suite
+python3 tools/bench_extreme.py    # full workload + effort + context + concurrency suite
+```
+Raw outputs land in `/tmp/titanverse-bench.json` and `/tmp/titanverse-extreme.json`.
 
-| Prompt tokens | TTFT | Prefill speed |
+---
+
+## 1. Decode speed by workload *(temperature 1.0, reasoning_effort high)*
+
+| Workload | Decode | Tokens | MTP acceptance* |
+|---|---:|---:|---:|
+| Prose (narrative) | 57.5 tok/s | 511 | ~51% |
+| Code (Python + pytest) | 66.5 tok/s | 511 | ~47% |
+| Math (word problem) | 69.6 tok/s | 510 | ~52% |
+| Reasoning (logic) | 70.8 tok/s | 511 | ~69% |
+| Chat (advice) | 61.1 tok/s | 511 | — |
+| Summarization | 58.2 tok/s | 511 | — |
+| Translation (EN→FR) | 61.3 tok/s | 319 | — |
+| Extraction (JSON) | 71.5 tok/s | 511 | — |
+| Tool calling | 72.4 tok/s | 96 | ~76% |
+| Vision (image QA) | 62.4 tok/s | 199 | ~53% |
+
+\* MTP acceptance varies by content; observed range **47–76%**, ~50–70% typical.
+
+**Quality checks passed:** math → exact `24/7` fraction; translation → flawless formal
+French; tool call → valid `get_weather({"city":"Paris","units":"c"})`; vision → all four
+quadrants correct; reasoning puzzle → correct deduction.
+
+## 2. Temperature sweep *(poem, 192 tokens)*
+
+| T | Decode | Determinism |
+|---:|---:|---|
+| 0.0 | 54.5 tok/s | ✅ byte-identical across runs |
+| 0.3 | 54.7 tok/s | — |
+| 0.7 | 53.6 tok/s | — |
+| 1.0 | 52.5 tok/s | — |
+| 1.5 | 52.4 tok/s | — |
+
+Speed is **temperature-invariant** (~52–55 tok/s). Greedy (`T=0`) is verified deterministic.
+
+## 3. Reasoning-effort sweep *(math, per-request)*
+
+| effort | Decode | Tokens | Reasoning | Answer |
+|---|---:|---:|---:|---|
+| none | 62.8 tok/s | 158 | 466 ch | ✅ |
+| low | 70.0 tok/s | 170 | 437 ch | ✅ |
+| high | 63.1 tok/s | 438 | 1,449 ch | ✅ |
+| max | 69.8 tok/s | 511 | 1,801 ch | ✅ |
+
+Per-token speed constant; higher effort emits more reasoning tokens.
+
+## 4. Prefill / context *(cold, unique prompts)*
+
+| Prompt tokens | TTFT | Prefill |
 |---:|---:|---:|
-| 3,350 | 1.06 s | 3,168 tok/s |
-| 14,434 | 4.04 s | 3,574 tok/s |
-| 60,766 | 17.8 s | 3,412 tok/s |
-| 245,932 | 96.8 s | 2,540 tok/s |
+| 2,625 | 0.72 s | 3,646 tok/s |
+| 29,128 | 8.33 s | 3,497 tok/s |
+| 149,700 | 49.4 s | 3,029 tok/s |
+| 300,377 | 136.1 s | 2,206 tok/s |
 
-Prefill peaks around **3.5K tok/s** at 14K–60K prompts; long-context attention
-(246K tokens) reduces it to ~2.5K tok/s.
+## 5. Prefix cache
 
-## Decode (streaming, temperature 1.0)
+| Run | Prompt | TTFT | Hit |
+|---|---:|---:|---:|
+| Cold | 149,685 | 49.7 s | 0% |
+| Warm (identical) | 149,685 | **0.037 s** | **100%** |
 
-| Scenario | Prompt | Output | Decode speed | MTP acceptance |
-|---|---:|---:|---:|---:|
-| Short context | 3.4K | 32 | 54 tok/s | 47% |
-| Medium context | 14.4K | 32 | 64 tok/s | 61% |
-| Long context | 60.8K | 32 | 57 tok/s | 53% |
-| Very long context | 245.9K | 32 | 52 tok/s | 61% |
-| 30K prompt, 512 out | 29.9K | 494 | 62 tok/s | 59% |
-| Short prompt (24 tok) | 24 | 53–60 | 68–76 tok/s | 63–76% |
+**1,347× faster resume.**
 
-Single-stream decode is **~52–76 tok/s** depending on context length and MTP
-acceptance. The engine serializes requests (single GPU stream); concurrent
-clients queue.
+## 6. Concurrency *(single stream — requests serialize)*
 
-## Temperature behavior
+| Users | Wall | Aggregate |
+|---:|---:|---:|
+| 1 | 1.9 s | 66.0 tok/s |
+| 2 | 3.6 s | 70.3 tok/s |
+| 4 | 7.0 s | 72.7 tok/s |
 
-- `temperature=0` (greedy, fixed seed): **identical output across repeated runs** — deterministic.
-- `temperature=1.0`: outputs vary between runs as expected; decode speed is
-  unchanged by temperature (68–76 tok/s on short prompts at both T=0 and T=1).
+Wall time scales linearly → one request at a time. Aggregate stays ~66–73 tok/s.
 
-## Prefix caching
+## 7. Sustained decode & thermals
 
-| Run | Prompt | TTFT |
-|---|---:|---:|
-| Cold (first sight) | 245,897 tokens | 97.3 s |
-| Warm (identical prompt again) | 245,897 tokens | **39 ms** |
+- **1,535 tokens @ 61.2 tok/s** over 25.2 s — stable, no drift.
+- GPU: **61 °C idle → 72 °C under load** (~64 W). **No throttling.**
 
-The hybrid prefix cache turns a 97-second cold prefill into a **39 ms resume**
-(~2,500× faster) for repeated long contexts (system prompts, tool schemas,
-agent histories).
+---
 
-## Thermals (GB10)
+## Reference: vLLM recipe comparison
 
-| State | GPU temp | Power |
-|---|---:|---:|
-| Idle | 61 °C | 15 W |
-| Under decode load | 70–72 °C | ~64 W |
-
-Well within thermal headroom; no throttling observed during benchmark runs.
+The [vLLM DGX Spark recipe](https://github.com/sojufx/Mistral5-NemoChonk-Nano-NVFP4-DGX-Spark)
+for the same checkpoint reports **50.8 tok/s single, 121 tok/s @ 4 users**. Titanverse
+trades multi-user batching for **higher single-stream speed + a far more aggressive prefix
+cache**. See the [README comparison table](README.md#-why-titanverse).
